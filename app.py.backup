@@ -1,0 +1,424 @@
+from fastapi import FastAPI
+from pydantic import BaseModel
+from typing import List, Dict, Any, Optional
+import os, re, math
+import numpy as np
+
+import spacy
+from spacy.tokens import Doc
+from spacy.pipeline import EntityRuler
+from collections import Counter
+from sentence_transformers import SentenceTransformer
+from transformers import pipeline
+from rapidfuzz import process
+import yake
+
+# ------------- Fonctions utilitaires -------------
+def cosine(a, b):
+    """Version NumPy robuste de cosine similarity"""
+    a = np.asarray(a).ravel()
+    b = np.asarray(b).ravel()
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return float(np.dot(a, b) / (na * nb))
+
+def cosine_sim(u, v):
+    """Version alternative compatible"""
+    return cosine(u, v)
+
+def truthy_len(x):
+    """Vérifie si un objet a une longueur > 0 de manière sûre"""
+    try:
+        return x is not None and len(x) > 0
+    except Exception:
+        try:
+            return getattr(x, 'shape', (0,))[0] > 0
+        except Exception:
+            return False
+
+# ------------- Modèles -------------
+# spaCy FR (rapide/robuste)
+nlp = spacy.load("fr_core_news_md")
+# Ruler ajouté au pipeline (patterns injectés requête par requête)
+ruler = nlp.add_pipe("entity_ruler", before="ner")
+
+# SBERT (embeddings)
+sbert = SentenceTransformer("all-MiniLM-L6-v2")
+
+# CamemBERT NER (HF) — plus précis en FR
+try:
+    hf_ner = pipeline(
+        "token-classification",
+        model="Jean-Baptiste/camembert-ner",
+        aggregation_strategy="simple",
+        use_fast=True
+    )
+except Exception as e:
+    hf_ner = None  # fallback silencieux si jamais
+
+# Stoplist courte FR (complément de t.is_stop)
+STOP = set("""
+a ai ait ainsi alors apres assez au auprès auquel aussi autre autres avant avec avoir
+bien car ce cela ces cette comme comment d dans de des du donc dont en encore entre est et
+etre il ils elle elles on nous vous je tu leur leurs les la le un une au aux des
+mais ou où ne pas plus pour pourquoi quand que quel quelle quelles quels qui sans se
+ses son sa sur tres très tout tous vers vos votre vos ceci cela ça c'
+""".split())
+
+# ------------- Schémas d'entrée -------------
+class DocIn(BaseModel):
+    docId: str = ""
+    title: str = ""
+    text: str
+    query: Optional[str] = None
+    top_k: int = 25
+    # boosters facultatifs pour marques/produits :
+    brands: Optional[List[str]] = None
+    enable_camembert: bool = True
+    enable_ruler: bool = False
+    enable_fuzzy: bool = True
+
+app = FastAPI()
+
+# ------------- Utils texte -------------
+def normalize_text(raw: str) -> str:
+    t = re.sub(r'<script[\s\S]*?</script>', ' ', raw, flags=re.I)
+    t = re.sub(r'<style[\s\S]*?</style>', ' ', t, flags=re.I)
+    t = re.sub(r'<[^>]+>', ' ', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+def word_count(text: str) -> int:
+    return len(re.findall(r"\b\w+(?:[-'']\w+)*\b", text, flags=re.UNICODE))
+
+def first_n_words(text: str, n: int) -> str:
+    words = re.findall(r"\S+", text)
+    return " ".join(words[:n])
+
+def token_ok(t):
+    return t.is_alpha and not t.is_stop and t.lemma_ and len(t.lemma_)>2 and t.lemma_.lower() not in STOP
+
+def ngrams_from_doc(doc: Doc, n: int):
+    toks = [t.lemma_.lower() for t in doc if token_ok(t)]
+    out = []
+    for i in range(len(toks)-n+1):
+        g = toks[i:i+n]
+        if any(w in STOP for w in g):
+            continue
+        out.append(" ".join(g))
+    return out
+
+def paragraphs(text: str):
+    parts = [p.strip() for p in re.split(r'\n{2,}|(?<=\.)\s{2,}', text) if p.strip()]
+    if not parts:
+        parts = [s.strip() for s in re.split(r'(?<=[\.\!\?])\s+', text) if s.strip()]
+    return parts
+
+def topk(d: Dict[str, float], k: int):
+    return sorted(d.items(), key=lambda x: x[1], reverse=True)[:k]
+
+def find_spans(text: str, terms: List[str], max_hits_per_term=6):
+    spans = []
+    low = text.lower()
+    for term in terms:
+        pat = re.escape(term.lower())
+        hits = 0
+        for m in re.finditer(rf'\b{pat}\b', low):
+            spans.append({"start": m.start(), "end": m.end(), "text": text[m.start():m.end()], "term": term})
+            hits += 1
+            if hits >= max_hits_per_term:
+                break
+    # fusion chevauchements
+    spans.sort(key=lambda s: s["start"])
+    merged = []
+    for sp in spans:
+        if not merged or sp["start"] > merged[-1]["end"]:
+            merged.append(sp)
+        else:
+            merged[-1]["end"] = max(merged[-1]["end"], sp["end"])
+    return merged
+
+# ------------- Récup "brands" -------------
+def load_brand_list() -> List[str]:
+    # ENV BRANDS="Foo,Bar" ou fichier /app/brands.txt (1 par ligne)
+    out = []
+    env_csv = os.getenv("BRANDS", "")
+    if env_csv:
+        out += [b.strip() for b in env_csv.split(",") if b.strip()]
+    path = "/app/brands.txt"
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                out += [ln.strip() for ln in f if ln.strip()]
+        except Exception:
+            pass
+    # dédoublon en gardant la casse du 1er
+    seen = {}
+    for b in out:
+        k = b.lower()
+        if k not in seen:
+            seen[k] = b
+    return list(seen.values())
+
+# ------------- NER "ensemble" -------------
+def ner_spacy(doc: Doc):
+    return [{"start":e.start_char,"end":e.end_char,"text":e.text,"label":e.label_,"source":"spacy","score":1.0} for e in doc.ents]
+
+def ner_camembert(text: str, enabled=True, max_len_chars=1800):
+    """
+    Safe NER with CamemBERT:
+    - skip if disabled or model missing
+    - chunk long texts at sentence boundaries
+    - catch HF exceptions and continue
+    """
+    if not enabled or hf_ner is None:
+        return []
+    ents = []
+    if not text:
+        return ents
+    # Build chunks ~max_len_chars near punctuation
+    chunks = []
+    start = 0
+    L = len(text)
+    hard_cap = 20  # never analyze more than ~20 chunks
+    while start < L and len(chunks) < hard_cap:
+        end = min(L, start + max_len_chars)
+        # try to end at a sentence boundary
+        boundary = max(text.rfind('.', start, end),
+                       text.rfind('!', start, end),
+                       text.rfind('?', start, end))
+        if boundary == -1 or boundary <= start + int(0.5 * max_len_chars):
+            boundary = end
+        else:
+            boundary += 1
+        chunks.append((start, boundary))
+        start = boundary
+
+    for s0, s1 in chunks:
+        ch = text[s0:s1]
+        try:
+            out = hf_ner(ch, truncation=True)
+        except Exception:
+            continue
+        for e in out:
+            s = int(e.get("start", 0)) + s0
+            t = int(e.get("end", 0)) + s0
+            ents.append({
+                "start": s, "end": t,
+                "text": text[s:t],
+                "label": e.get("entity_group", "MISC"),
+                "source": "camembert",
+                "score": float(e.get("score", 0.0))
+            })
+    return ents
+
+def ner_ruler_exact(text: str, brands: List[str], enabled=True):
+    if not enabled or not brands:
+        return []
+    ents = []
+    low = text.lower()
+    for b in brands:
+        b_low = re.escape(b.lower())
+        for m in re.finditer(rf'\b{b_low}\b', low):
+            ents.append({"start": m.start(), "end": m.end(), "text": text[m.start():m.end()],
+                         "label":"ORG", "source":"ruler", "score":1.0})
+    return ents
+
+def ner_fuzzy_tokens(doc: Doc, brands: List[str], enabled=True, cutoff=90):
+    if not enabled or not brands:
+        return []
+    ents = []
+    for t in doc:
+        if t.is_alpha and (t.is_title or t.ent_type_ in {"ORG","PRODUCT","PERSON"}) and len(t.text)>=4:
+            m = process.extractOne(t.text, brands, score_cutoff=cutoff)
+            if m:
+                ents.append({"start": t.idx, "end": t.idx+len(t.text), "text": t.text,
+                             "label":"ORG", "source":"fuzzy", "score": float(m[1])/100.0, "canonical": m[0]})
+    return ents
+
+def merge_entities(items: List[Dict[str,Any]]):
+    # priorité: ruler > camembert > spacy > fuzzy
+    prio = {"ruler":3, "camembert":2, "spacy":1, "fuzzy":0}
+    items = sorted(items, key=lambda x: (x["start"], -(prio.get(x["source"],0)), -x.get("score",0)))
+    merged = []
+    for e in items:
+        if not merged:
+            merged.append(e)
+            continue
+        last = merged[-1]
+        # chevauchement -> remplace si prio supérieure ou meilleur score
+        if not (e["end"] <= last["start"] or e["start"] >= last["end"]):
+            if prio.get(e["source"],0) > prio.get(last["source"],0) or e.get("score",0) > last.get("score",0):
+                merged[-1] = e
+        else:
+            merged.append(e)
+    return merged
+
+# ------------- Extraction principale -------------
+def extract(doc: Doc, text: str, query: Optional[str], top_k: int,
+           brands_payload: Optional[List[str]],
+           enable_camembert: bool, enable_ruler: bool, enable_fuzzy: bool):
+
+    # 1) Brands (ENV/fichier + payload)
+    base_brands = load_brand_list()
+    if brands_payload:
+        lower = {b.lower() for b in base_brands}
+        for b in brands_payload:
+            if b and b.lower() not in lower:
+                base_brands.append(b)
+
+    # Injecte patterns dans le Ruler (pour cette requête)
+    ruler.patterns = []
+    if enable_ruler and base_brands:
+        ruler.add_patterns([{"label":"ORG","pattern": b} for b in base_brands])
+
+    # 2) NER sources
+    ents_spacy = ner_spacy(doc)
+    ents_cam   = ner_camembert(text, enabled=enable_camembert)
+    ents_rul   = ner_ruler_exact(text, base_brands, enabled=enable_ruler)
+    ents_fuz   = ner_fuzzy_tokens(doc, base_brands, enabled=enable_fuzzy)
+    merged_ents = merge_entities(ents_rul + ents_cam + ents_spacy + ents_fuz)
+
+    # 3) n-grams
+    uni = Counter(ngrams_from_doc(doc, 1))
+    bi  = Counter(ngrams_from_doc(doc, 2))
+    tri = Counter(ngrams_from_doc(doc, 3))
+
+    # 4) Keyphrases YAKE
+    kw_extractor = yake.KeywordExtractor(lan="fr", n=3, top=top_k)
+    yake_kps = kw_extractor.extract_keywords(text)
+    yake_ranked = [{"text": p, "score": float(1.0/(s+1e-9))} for p,s in yake_kps]
+    yake_ranked.sort(key=lambda x: x["score"], reverse=True)
+
+    # 5) Candidats (TF + YAKE) pour ranking sémantique
+    candidates = set([t for t,_ in uni.most_common(50)])
+    candidates |= set([t for t,_ in bi.most_common(50)])
+    candidates |= set([t for t,_ in tri.most_common(50)])
+    candidates |= set([y["text"].lower() for y in yake_ranked[:top_k]])
+    cand_list = list(candidates)
+
+    # 6) Similarités (doc & query) via SBERT
+    doc_emb = sbert.encode([text[:6000]])[0]
+    cand_embs = sbert.encode(cand_list) if cand_list else np.empty((0, 0))
+    cand_doc_sim = [cosine_sim(doc_emb, e) for e in cand_embs] if truthy_len(cand_embs) else []
+
+    query_sim = []
+    para_scores = []
+    paras = paragraphs(text)
+    if query:
+        q_emb = sbert.encode([query])[0]
+        query_sim = [cosine_sim(q_emb, e) for e in cand_embs] if truthy_len(cand_embs) else []
+        para_embs = sbert.encode([p[:3000] for p in paras]) if paras else []
+        para_scores = [cosine_sim(q_emb, pe) for pe in para_embs] if truthy_len(para_embs) else []
+
+    # 7) Score combiné (pondérations simples)
+    tf_map = Counter()
+    tf_map.update(uni)
+    tf_map.update(bi)
+    tf_map.update(tri)
+    tf_max = max(tf_map.values()) if tf_map else 1
+    combined = {}
+    for i, term in enumerate(cand_list):
+        tf_norm = tf_map[term] / tf_max if term in tf_map else 0.0
+        s_doc = cand_doc_sim[i] if cand_doc_sim else 0.0
+        s_q   = query_sim[i] if query_sim else 0.0
+        combined[term] = 0.55*s_doc + 0.35*tf_norm + 0.10*s_q
+
+    bold_terms = [t for t,_ in topk(combined, top_k)]
+    bold_spans = find_spans(text, bold_terms, max_hits_per_term=6)
+
+    def pack(counter: Counter, k: int):
+        return [{"text": t, "tf": int(c)} for t,c in counter.most_common(k)]
+
+    return {
+        "entities": merged_ents,  # [{start,end,text,label,source,score,canonical?}]
+        "ngrams": {
+            "unigrams": pack(uni, top_k),
+            "bigrams":  pack(bi,  top_k),
+            "trigrams": pack(tri, top_k),
+        },
+        "keyphrases": yake_ranked[:top_k],
+        "semantic": {
+            "top_candidates": [{"text": t, "score": combined[t]} for t,_ in topk(combined, top_k)],
+            "paragraphs": [
+                {"idx": i, "similarity_to_query": (para_scores[i] if para_scores else None), "text_preview": paras[i][:160]}
+                for i in range(len(paras))
+            ]
+        },
+        "bold_spans": bold_spans
+    }
+
+# ------------- Endpoints -------------
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+@app.get("/info")
+def info():
+    return {"spacy_model": nlp.meta.get("name"), "camembert": bool(hf_ner), "sbert": "all-MiniLM-L6-v2"}
+
+@app.post("/seo")
+def seo(payload: DocIn):
+    import traceback
+    try:
+        full_text = normalize_text(payload.text)
+        intro_text = first_n_words(full_text, 200)
+        lengths = {"words": word_count(full_text), "chars": len(full_text)}
+
+        # FULL
+        doc_full  = nlp(full_text)
+        res_full  = extract(doc_full, full_text, payload.query, payload.top_k,
+                            payload.brands, payload.enable_camembert,
+                            payload.enable_ruler, payload.enable_fuzzy)
+
+        # INTRO 200
+        doc_intro = nlp(intro_text)
+        res_intro = extract(doc_intro, intro_text, payload.query, payload.top_k,
+                            payload.brands, payload.enable_camembert,
+                            payload.enable_ruler, payload.enable_fuzzy)
+
+        return {
+            "docId": payload.docId,
+            "title": payload.title,
+            "length": lengths,
+            "full": res_full,
+            "intro200": {
+                "text_preview": intro_text[:240],
+                **res_intro
+            }
+        }
+    except Exception as e:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=500, content={
+            "error":"seo_failed",
+            "detail":str(e),
+            "trace": traceback.format_exc()[-1800:]
+        })
+
+# Endpoint simple historique
+@app.post("/analyze")
+def analyze(payload: Dict[str, Any]):
+    try:
+        text = normalize_text(payload.get("text",""))
+        title = payload.get("title","")
+        docId = payload.get("docId","")
+        sp = nlp(text)
+        entities = [{"text": e.text, "label": e.label_} for e in sp.ents]
+        keywords = [t.lemma_ for t in sp if t.is_alpha and not t.is_stop][:20]
+        emb = sbert.encode([text[:5000]])[0].tolist()
+        return {
+            "docId": docId, 
+            "title": title, 
+            "word_count": len(text.split()), 
+            "entities": entities, 
+            "keywords": keywords, 
+            "embedding": emb
+        }
+    except Exception as e:
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=500, content={
+            "error":"analyze_failed",
+            "detail":str(e)
+        })
